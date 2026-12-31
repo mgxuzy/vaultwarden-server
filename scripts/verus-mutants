@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Dual-mode runner:
+#   Direct invocation: runs `cargo mutants` against `vw-core` using Verus (Z3) as the test oracle.
+#   CARGO shim mode (VERUS_MUTANTS_SHIM=1): forwards metadata/build to real cargo, runs `verus` on `test`.
+if [[ "${VERUS_MUTANTS_SHIM:-}" != "1" ]]; then
+    SELF="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
+    export REAL_CARGO="${REAL_CARGO:-$(command -v cargo)}"
+    export VERUS_BIN="${VERUS_BIN:-$(command -v verus || echo "$HOME/.local/bin/verus")}"
+    CARGO_MUTANTS="${CARGO_MUTANTS:-$(command -v cargo-mutants || echo "$HOME/.local/bin/cargo-mutants")}"
+    export VERUS_MUTANTS_SHIM=1
+    exec env CARGO="$SELF" "$CARGO_MUTANTS" mutants -p vw-core --jobs "${JOBS:-4}" --timeout 60 "$@"
+fi
+
+if [[ "${1:-}" == "test" ]]; then
+    for arg in "$@"; do
+        if [[ "$arg" == "--no-run" ]]; then
+            exec "$REAL_CARGO" "$@"
+        fi
+    done
+    exec "$VERUS_BIN" --crate-type=lib --edition=2024 --num-threads 1 crates/vw-core/src/lib.rs
+fi
+
+exec "$REAL_CARGO" "$@"

@@ -1,0 +1,2 @@
+exclude_globs = ["src/main.rs", "src/bin/*.rs"]
+exclude_re = ["replace (Firestore::connect|Config::from_env|serve) "]
