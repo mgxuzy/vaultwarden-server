@@ -185,7 +185,7 @@ async fn main() -> Res {
     let live = if domain_url.is_empty() {
         let url = gc.run(&desc_args, false).await?;
         let uf = format!("--update-env-vars=DOMAIN={url}");
-        let mut upd = vec!["run", "services", "update", &service, "--region", &region, "--max-instances=1", &uf];
+        let mut upd = vec!["alpha", "run", "services", "update", &service, "--region", &region, "--max=1", &uf];
         if is_starter { upd.push("--no-cpu-boost"); }
         gc.run(&upd, true).await?;
         url
