@@ -1,0 +1,121 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Idempotent, non-interactive setup for the hermetic Nix 2.36.1 flake environment.
+# Works natively when /nix/store already exists, or installs rootless single-user
+# Nix 2.36.1 with sandbox=true via bubblewrap when running without root access to /.
+
+NIX_VERSION="2.36.1"
+NIX_SHA256="f2e2db957cdd61d1553e1080e984044413cf46c714ce06ba2e2cc9b84297e678"
+NIX_URL="https://releases.nixos.org/nix/nix-${NIX_VERSION}/nix-${NIX_VERSION}-x86_64-linux.tar.xz"
+REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+
+configure_bashrc() {
+    local bashrc="$HOME/.bashrc"
+    touch "$bashrc"
+    sed -i '/case \$- in/,/esac/d' "$bashrc" 2>/dev/null || true
+    grep -qxF 'export PATH="$HOME/.local/bin:$PATH"' "$bashrc" \
+        || echo 'export PATH="$HOME/.local/bin:$PATH"' >> "$bashrc"
+    grep -qxF 'export NIX_SSL_CERT_FILE="/etc/ssl/certs/ca-certificates.crt"' "$bashrc" \
+        || echo 'export NIX_SSL_CERT_FILE="/etc/ssl/certs/ca-certificates.crt"' >> "$bashrc"
+}
+
+write_nix_conf() {
+    mkdir -p "$HOME/.config/nix"
+    cat > "$HOME/.config/nix/nix.conf" <<'EOF'
+experimental-features = nix-command flakes
+sandbox = true
+fallback = true
+max-jobs = auto
+EOF
+}
+
+setup_rootless_nix() {
+    if ! command -v bwrap >/dev/null 2>&1; then
+        sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq
+        sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq bubblewrap
+    fi
+
+    mkdir -p "$HOME/.local/share/nix-root/nix" "$HOME/.local/bin" "$HOME/.local/state/nix/profiles"
+
+    cat > "$HOME/.local/bin/nix-chroot" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+NIX_ROOT="${NIX_ROOT:-$HOME/.local/share/nix-root/nix}"
+
+if [[ -d /nix/store || "${NIX_CHROOT_ACTIVE:-}" == "1" ]]; then
+    exec "$@"
+fi
+
+args=(
+    --unshare-user
+    --uid "$(id -u)"
+    --gid "$(id -g)"
+    --proc /proc
+    --dev-bind /dev /dev
+    --bind "$NIX_ROOT" /nix
+    --setenv NIX_CHROOT_ACTIVE 1
+    --chdir "$PWD"
+)
+
+for entry in /*; do
+    base="${entry#/}"
+    case "$base" in
+        proc|dev|nix|root|overlay|merged|.) continue ;;
+    esac
+    if [[ -L "$entry" ]]; then
+        args+=(--symlink "$(readlink "$entry")" "$entry")
+    elif [[ -d "$entry" && -r "$entry" && -x "$entry" ]]; then
+        args+=(--dev-bind "$entry" "$entry")
+    fi
+done
+
+exec bwrap "${args[@]}" -- "$@"
+EOF
+    chmod +x "$HOME/.local/bin/nix-chroot"
+
+    local installed_ver=""
+    if "$HOME/.local/bin/nix-chroot" test -x "$HOME/.nix-profile/bin/nix" 2>/dev/null; then
+        installed_ver="$("$HOME/.local/bin/nix-chroot" "$HOME/.nix-profile/bin/nix" --version 2>/dev/null || true)"
+    fi
+
+    if [[ "$installed_ver" != "nix (Nix) ${NIX_VERSION}" ]]; then
+        NIX_INSTALL_TMPDIR="$(mktemp -d)"
+        trap 'rm -rf "${NIX_INSTALL_TMPDIR:-}"' EXIT
+        curl -fsSL "$NIX_URL" -o "$NIX_INSTALL_TMPDIR/nix.tar.xz"
+        echo "${NIX_SHA256}  $NIX_INSTALL_TMPDIR/nix.tar.xz" | sha256sum -c -
+        tar -xJf "$NIX_INSTALL_TMPDIR/nix.tar.xz" -C "$NIX_INSTALL_TMPDIR"
+        "$HOME/.local/bin/nix-chroot" "$NIX_INSTALL_TMPDIR/nix-${NIX_VERSION}-x86_64-linux/install" --no-modify-profile
+        rm -rf "$NIX_INSTALL_TMPDIR"
+        NIX_INSTALL_TMPDIR=""
+    fi
+
+    write_nix_conf
+
+    for cmd in nix nix-build nix-channel nix-collect-garbage nix-copy-closure nix-env nix-hash nix-instantiate nix-prefetch-url nix-shell nix-store; do
+        cat > "$HOME/.local/bin/$cmd" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+export NIX_SSL_CERT_FILE="\${NIX_SSL_CERT_FILE:-/etc/ssl/certs/ca-certificates.crt}"
+exec "\$HOME/.local/bin/nix-chroot" "\$HOME/.nix-profile/bin/$cmd" "\$@"
+EOF
+        chmod +x "$HOME/.local/bin/$cmd"
+    done
+
+    configure_bashrc
+    export PATH="$HOME/.local/bin:$PATH"
+    export NIX_SSL_CERT_FILE="${NIX_SSL_CERT_FILE:-/etc/ssl/certs/ca-certificates.crt}"
+}
+
+if [[ -d /nix/store ]] && command -v nix >/dev/null 2>&1; then
+    if ! nix --extra-experimental-features 'nix-command flakes' config show experimental-features 2>/dev/null | grep -qw flakes; then
+        write_nix_conf
+    fi
+else
+    setup_rootless_nix
+fi
+
+# Warm and verify the pinned flake checks and devShell without mutating flake.lock.
+nix flake check --no-update-lock-file "$REPO_ROOT"
+mkdir -p "$HOME/.local/state/nix/profiles"
+nix develop --no-update-lock-file --profile "$HOME/.local/state/nix/profiles/vaultwarden-devshell" "$REPO_ROOT" -c true
