@@ -18,7 +18,9 @@
       };
       lib = pkgs.lib;
 
-      rustToolchain = pkgs.rust-bin.stable."1.101.0".default.override {
+      cargoToml = builtins.fromTOML (builtins.readFile ./Cargo.toml);
+
+      rustToolchain = pkgs.rust-bin.stable.${cargoToml.workspace.package.rust-version}.default.override {
         extensions = [ "rust-src" ];
         targets = [ "x86_64-unknown-linux-musl" ];
       };
@@ -57,6 +59,9 @@
         fileset = lib.fileset.unions [
           ./Cargo.toml
           ./Cargo.lock
+          ./Procfile
+          ./firestore.rules
+          ./.gcloudignore
           ./crates
           ./src
           ./tests
@@ -64,8 +69,8 @@
       };
 
       commonArgs = {
-        pname = "vw-run";
-        version = "0.2.0";
+        pname = cargoToml.package.name;
+        version = cargoToml.workspace.package.version;
         inherit src;
         cargoLock.lockFile = ./Cargo.lock;
       };
@@ -110,9 +115,9 @@
       };
 
       apps.${system} = {
-        default = { type = "app"; program = "${vw-run}/bin/server"; meta.description = "Vaultwarden Firestore persistence proxy server"; };
-        server = { type = "app"; program = "${vw-run}/bin/server"; meta.description = "Vaultwarden Firestore persistence proxy server"; };
-        deploy = { type = "app"; program = "${vw-run}/bin/deploy"; meta.description = "One-shot Cloud Run Starter Tier deployer"; };
+        default = { type = "app"; program = "${vw-run}/bin/server"; meta.description = "Vaultwarden Drive-backed AEAD persistence proxy server"; };
+        server = { type = "app"; program = "${vw-run}/bin/server"; meta.description = "Vaultwarden Drive-backed AEAD persistence proxy server"; };
+        deploy = { type = "app"; program = "${vw-run}/bin/deploy"; meta.description = "One-shot Cloud Run Starter Tier + Google Drive deployer"; };
       };
 
       checks.${system} = {

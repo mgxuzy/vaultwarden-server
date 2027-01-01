@@ -1,29 +1,41 @@
 #![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
-#![allow(clippy::manual_range_contains, clippy::manual_div_ceil, clippy::byte_char_slices, clippy::needless_range_loop)]
+#![allow(clippy::manual_range_contains, clippy::byte_char_slices, clippy::needless_range_loop, clippy::manual_is_multiple_of)]
 use vstd::prelude::*;
 
 verus! {
 
-pub const SQLITE_PAGE_SIZE: usize = 65536;
-pub const SQLITE_HEADER_MIN: usize = 32;
-pub const MAX_DB_LEN: usize = usize::MAX - SQLITE_PAGE_SIZE;
+pub const FRAME_MAGIC: [u8; 4] = [b'V', b'W', b'D', b'1'];
+pub const FRAME_HDR_LEN: usize = 17;
+pub const FRAME_TAG_LEN: usize = 16;
+pub const FRAME_MIN_LEN: usize = FRAME_HDR_LEN + FRAME_TAG_LEN;
+pub const FLAG_RAW: u8 = 0;
+pub const FLAG_LZ4: u8 = 1;
+pub const MAX_PREV_DBS: usize = 3;
+pub const MULTIPART_MAX_BYTES: usize = 5 * 1024 * 1024;
+pub const RESUMABLE_CHUNK_ALIGN: usize = 262_144;
+pub const DEFAULT_RESUMABLE_CHUNK: usize = 4_194_304;
+pub const ORPHAN_SWEEP_INTERVAL: u64 = 64;
 
-/// 101-byte prefix of an empty 64 KiB-page SQLite 3 database (zero-extended via `set_len(65536)`).
-pub const SQLITE_64K_SEED: [u8; 101] = [
-    b'S', b'Q', b'L', b'i', b't', b'e', b' ', b'f', b'o', b'r', b'm', b'a', b't', b' ', b'3', 0,
-    0, 1, 1, 1, 0, 64, 32, 32, 0, 0, 0, 0, 0, 0, 0, 1,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0x0d,
-];
+const MIN_TWO_SEGS_LEN: usize = 3;
+pub const ATT_PREFIX_LEN: usize = 12;
+pub const SENDS_PREFIX_LEN: usize = 6;
+pub const ATT_ROUTE_LEN: usize = 13;
+pub const SENDS_ROUTE_LEN: usize = 11;
+pub const ATT_PREFIX: [u8; ATT_PREFIX_LEN] = [b'a', b't', b't', b'a', b'c', b'h', b'm', b'e', b'n', b't', b's', b'/'];
+pub const SENDS_PREFIX: [u8; SENDS_PREFIX_LEN] = [b's', b'e', b'n', b'd', b's', b'/'];
+pub const ATT_ROUTE: [u8; ATT_ROUTE_LEN] = [b'/', b'a', b't', b't', b'a', b'c', b'h', b'm', b'e', b'n', b't', b's', b'/'];
+pub const SENDS_ROUTE: [u8; SENDS_ROUTE_LEN] = [b'/', b'a', b'p', b'i', b'/', b's', b'e', b'n', b'd', b's', b'/'];
+const ATT_MIN_KEY_LEN: usize = ATT_PREFIX_LEN + MIN_TWO_SEGS_LEN;
+const SENDS_MIN_KEY_LEN: usize = SENDS_PREFIX_LEN + MIN_TWO_SEGS_LEN;
+const ATT_MIN_ROUTE_LEN: usize = ATT_ROUTE_LEN + MIN_TWO_SEGS_LEN;
+const SENDS_MIN_ROUTE_LEN: usize = SENDS_ROUTE_LEN + MIN_TWO_SEGS_LEN;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DbMeta {
-    pub page_size: usize,
-    pub page_count: usize,
-    pub counter: u32,
+pub struct FrameHeader {
+    pub flags: u8,
+    pub epoch: u64,
+    pub seq: u32,
+    pub payload_len: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,310 +44,445 @@ pub struct LockTransition {
     pub should_respawn: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DocKind {
-    Head,
-    Rsa,
-    Page(usize),
-    Other,
+pub open spec fn spec_u64_byte(v: u64, i: int) -> u8 {
+    ((v >> ((i * 8) as u64)) & 0xffu64) as u8
 }
 
-pub open spec fn spec_be_u16(b0: u8, b1: u8) -> int {
-    (b0 as int) * 256 + (b1 as int)
+pub open spec fn spec_u32_byte(v: u32, i: int) -> u8 {
+    ((v >> ((i * 8) as u32)) & 0xffu32) as u8
 }
 
-pub open spec fn spec_be_u32(b0: u8, b1: u8, b2: u8, b3: u8) -> int {
-    (b0 as int) * 16_777_216 + (b1 as int) * 65_536 + (b2 as int) * 256 + (b3 as int)
+pub open spec fn spec_le_u64(s: Seq<u8>, off: int) -> u64 {
+    (s[off] as u64)
+        | ((s[off + 1] as u64) << 8)
+        | ((s[off + 2] as u64) << 16)
+        | ((s[off + 3] as u64) << 24)
+        | ((s[off + 4] as u64) << 32)
+        | ((s[off + 5] as u64) << 40)
+        | ((s[off + 6] as u64) << 48)
+        | ((s[off + 7] as u64) << 56)
 }
 
-pub open spec fn spec_valid_page_size(ps: usize) -> bool {
-    512 <= ps && ps <= SQLITE_PAGE_SIZE && (ps & (ps - 1) as usize) == 0
+pub open spec fn spec_le_u32(s: Seq<u8>, off: int) -> u32 {
+    (s[off] as u32)
+        | ((s[off + 1] as u32) << 8)
+        | ((s[off + 2] as u32) << 16)
+        | ((s[off + 3] as u32) << 24)
 }
 
-pub open spec fn spec_decode_page_size(raw: int) -> int {
-    if raw == 1 { SQLITE_PAGE_SIZE as int } else { raw }
+pub open spec fn spec_nonce(epoch: u64, seq: u32) -> Seq<u8> {
+    seq![
+        spec_u64_byte(epoch, 0), spec_u64_byte(epoch, 1), spec_u64_byte(epoch, 2), spec_u64_byte(epoch, 3),
+        spec_u64_byte(epoch, 4), spec_u64_byte(epoch, 5), spec_u64_byte(epoch, 6), spec_u64_byte(epoch, 7),
+        spec_u32_byte(seq, 0), spec_u32_byte(seq, 1), spec_u32_byte(seq, 2), spec_u32_byte(seq, 3),
+    ]
 }
 
-pub open spec fn spec_page_count(file_len: int, page_size: int) -> int {
-    if file_len == 0 { 0 } else { (file_len + page_size - 1) / page_size }
+pub open spec fn spec_header(flags: u8, epoch: u64, seq: u32) -> Seq<u8> {
+    seq![
+        FRAME_MAGIC[0], FRAME_MAGIC[1], FRAME_MAGIC[2], FRAME_MAGIC[3], flags,
+        spec_u64_byte(epoch, 0), spec_u64_byte(epoch, 1), spec_u64_byte(epoch, 2), spec_u64_byte(epoch, 3),
+        spec_u64_byte(epoch, 4), spec_u64_byte(epoch, 5), spec_u64_byte(epoch, 6), spec_u64_byte(epoch, 7),
+        spec_u32_byte(seq, 0), spec_u32_byte(seq, 1), spec_u32_byte(seq, 2), spec_u32_byte(seq, 3),
+    ]
 }
 
-pub open spec fn spec_page_start(idx: int, page_size: int) -> int {
-    idx * page_size
+pub open spec fn spec_is_safe_seg_byte(b: u8) -> bool {
+    (b'0' <= b && b <= b'9')
+        || (b'A' <= b && b <= b'Z')
+        || (b'a' <= b && b <= b'z')
+        || b == b'-'
+        || b == b'_'
+        || b == b'.'
 }
 
-pub open spec fn spec_page_end(idx: int, page_size: int, total_len: int) -> int {
-    let end = (idx + 1) * page_size;
-    if end <= total_len { end } else { total_len }
+pub open spec fn spec_valid_seg(s: Seq<u8>) -> bool {
+    &&& s.len() >= 1
+    &&& s != seq![b'.']
+    &&& s != seq![b'.', b'.']
+    &&& forall|i: int| 0 <= i < s.len() ==> spec_is_safe_seg_byte(#[trigger] s[i])
 }
 
-pub open spec fn spec_slice_differs(disk: Seq<u8>, shadow: Seq<u8>, start: int, end: int) -> bool {
-    shadow.len() < end || disk.subrange(start, end) != shadow.subrange(start, end)
+pub open spec fn spec_prefix_att() -> Seq<u8> {
+    ATT_PREFIX@
 }
 
-pub open spec fn spec_page_differs(disk: Seq<u8>, shadow: Seq<u8>, idx: int, page_size: int) -> bool {
-    spec_slice_differs(disk, shadow, spec_page_start(idx, page_size), spec_page_end(idx, page_size, disk.len() as int))
+pub open spec fn spec_prefix_sends() -> Seq<u8> {
+    SENDS_PREFIX@
 }
 
-pub open spec fn spec_is_digit(b: u8) -> bool {
-    b'0' <= b && b <= b'9'
+pub open spec fn spec_valid_two_segs(tail: Seq<u8>) -> bool {
+    exists|slash: int|
+        0 < slash < tail.len()
+            && #[trigger] tail[slash] == b'/'
+            && spec_valid_seg(tail.subrange(0, slash))
+            && spec_valid_seg(tail.subrange(slash + 1, tail.len() as int))
 }
 
-pub open spec fn spec_parse_digits(s: Seq<u8>) -> int
-    decreases s.len(),
-{
-    if s.len() == 0 { 0 } else { spec_parse_digits(s.drop_last()) * 10 + (s.last() - b'0') as int }
+pub open spec fn spec_valid_blob_key(k: Seq<u8>) -> bool {
+    (k.len() > ATT_PREFIX_LEN && k.subrange(0, ATT_PREFIX_LEN as int) == spec_prefix_att() && spec_valid_two_segs(k.subrange(ATT_PREFIX_LEN as int, k.len() as int)))
+        || (k.len() > SENDS_PREFIX_LEN && k.subrange(0, SENDS_PREFIX_LEN as int) == spec_prefix_sends() && spec_valid_two_segs(k.subrange(SENDS_PREFIX_LEN as int, k.len() as int)))
 }
 
-pub open spec fn spec_last_segment_start(full_name: Seq<u8>) -> int
-    decreases full_name.len(),
-{
-    if full_name.len() == 0 {
-        0
-    } else if full_name.last() == b'/' {
-        full_name.len() as int
-    } else {
-        spec_last_segment_start(full_name.drop_last())
-    }
-}
-
-/// Proves the 64 KiB seed constant parses cleanly to `(65536, 1, 0)` with valid SQLite 3 magic and B-tree header.
-proof fn lemma_seed_valid()
+proof fn lemma_le_u64_roundtrip(v: u64)
     ensures
-        SQLITE_64K_SEED[0] == b'S' && SQLITE_64K_SEED[15] == 0 && SQLITE_64K_SEED[100] == 0x0d,
-        spec_decode_page_size(spec_be_u16(SQLITE_64K_SEED[16], SQLITE_64K_SEED[17])) == SQLITE_PAGE_SIZE as int,
-        spec_valid_page_size(SQLITE_PAGE_SIZE),
-        spec_page_count(SQLITE_PAGE_SIZE as int, SQLITE_PAGE_SIZE as int) == 1,
-        spec_be_u32(SQLITE_64K_SEED[24], SQLITE_64K_SEED[25], SQLITE_64K_SEED[26], SQLITE_64K_SEED[27]) == 0,
+        spec_le_u64(
+            seq![
+                spec_u64_byte(v, 0), spec_u64_byte(v, 1), spec_u64_byte(v, 2), spec_u64_byte(v, 3),
+                spec_u64_byte(v, 4), spec_u64_byte(v, 5), spec_u64_byte(v, 6), spec_u64_byte(v, 7),
+            ],
+            0,
+        ) == v,
 {
-    assert((65536usize & 65535usize) == 0usize) by (bit_vector);
+    let b0 = ((v >> 0u64) & 0xffu64) as u8;
+    let b1 = ((v >> 8u64) & 0xffu64) as u8;
+    let b2 = ((v >> 16u64) & 0xffu64) as u8;
+    let b3 = ((v >> 24u64) & 0xffu64) as u8;
+    let b4 = ((v >> 32u64) & 0xffu64) as u8;
+    let b5 = ((v >> 40u64) & 0xffu64) as u8;
+    let b6 = ((v >> 48u64) & 0xffu64) as u8;
+    let b7 = ((v >> 56u64) & 0xffu64) as u8;
+    assert(
+        ((b0 as u64)
+            | ((b1 as u64) << 8)
+            | ((b2 as u64) << 16)
+            | ((b3 as u64) << 24)
+            | ((b4 as u64) << 32)
+            | ((b5 as u64) << 40)
+            | ((b6 as u64) << 48)
+            | ((b7 as u64) << 56)) == v
+    ) by (bit_vector)
+        requires
+            b0 == ((v >> 0u64) & 0xffu64) as u8,
+            b1 == ((v >> 8u64) & 0xffu64) as u8,
+            b2 == ((v >> 16u64) & 0xffu64) as u8,
+            b3 == ((v >> 24u64) & 0xffu64) as u8,
+            b4 == ((v >> 32u64) & 0xffu64) as u8,
+            b5 == ((v >> 40u64) & 0xffu64) as u8,
+            b6 == ((v >> 48u64) & 0xffu64) as u8,
+            b7 == ((v >> 56u64) & 0xffu64) as u8;
 }
 
-/// Proves O(1) swap fixed-point: once `shadow == disk`, zero pages are dirty.
-pub proof fn lemma_synced_shadow_has_zero_diffs(disk: Seq<u8>, page_size: usize)
+proof fn lemma_le_u32_roundtrip(v: u32)
+    ensures
+        spec_le_u32(
+            seq![
+                spec_u32_byte(v, 0), spec_u32_byte(v, 1), spec_u32_byte(v, 2), spec_u32_byte(v, 3),
+            ],
+            0,
+        ) == v,
+{
+    let b0 = ((v >> 0u32) & 0xffu32) as u8;
+    let b1 = ((v >> 8u32) & 0xffu32) as u8;
+    let b2 = ((v >> 16u32) & 0xffu32) as u8;
+    let b3 = ((v >> 24u32) & 0xffu32) as u8;
+    assert(
+        ((b0 as u32)
+            | ((b1 as u32) << 8)
+            | ((b2 as u32) << 16)
+            | ((b3 as u32) << 24)) == v
+    ) by (bit_vector)
+        requires
+            b0 == ((v >> 0u32) & 0xffu32) as u8,
+            b1 == ((v >> 8u32) & 0xffu32) as u8,
+            b2 == ((v >> 16u32) & 0xffu32) as u8,
+            b3 == ((v >> 24u32) & 0xffu32) as u8;
+}
+
+/// Proves AES-256-GCM 96-bit nonce construction `(epoch, seq) -> [u8; 12]` is strictly injective.
+pub proof fn lemma_nonce_injective(g1: u64, s1: u32, g2: u64, s2: u32)
     requires
-        spec_valid_page_size(page_size),
+        spec_nonce(g1, s1) == spec_nonce(g2, s2),
     ensures
-        forall|i: int| 0 <= i < spec_page_count(disk.len() as int, page_size as int)
-            ==> !spec_page_differs(disk, disk, i, page_size as int),
+        g1 == g2 && s1 == s2,
 {
-    assert forall|i: int| 0 <= i < spec_page_count(disk.len() as int, page_size as int)
-        implies !spec_page_differs(disk, disk, i, page_size as int)
-    by {
-        let e = spec_page_end(i, page_size as int, disk.len() as int);
-        assert(e <= disk.len() as int);
-    }
+    lemma_le_u64_roundtrip(g1);
+    lemma_le_u64_roundtrip(g2);
+    lemma_le_u32_roundtrip(s1);
+    lemma_le_u32_roundtrip(s2);
+    let n1 = spec_nonce(g1, s1);
+    let n2 = spec_nonce(g2, s2);
+    assert(n1.subrange(0, 8) =~= n2.subrange(0, 8));
+    assert(n1.subrange(8, 12) =~= n2.subrange(8, 12));
+    assert(spec_le_u64(n1, 0) == g1);
+    assert(spec_le_u64(n2, 0) == g2);
+    assert(spec_le_u32(n1, 8) == s1);
+    assert(spec_le_u32(n2, 8) == s2);
 }
 
-proof fn lemma_parse_digits_mono(s: Seq<u8>, prefix_len: int)
+/// Proves any encoded header round-trips through `spec_le_u64` / `spec_le_u32` identically.
+pub proof fn lemma_header_roundtrip(flags: u8, epoch: u64, seq: u32)
     requires
-        0 <= prefix_len <= s.len(),
-        forall|k: int| 0 <= k < s.len() ==> spec_is_digit(#[trigger] s[k]),
+        flags <= FLAG_LZ4,
     ensures
-        spec_parse_digits(s.subrange(0, prefix_len)) <= spec_parse_digits(s),
-    decreases s.len() - prefix_len,
+        spec_header(flags, epoch, seq)[4] == flags,
+        spec_le_u64(spec_header(flags, epoch, seq), 5) == epoch,
+        spec_le_u32(spec_header(flags, epoch, seq), 13) == seq,
 {
-    if prefix_len == s.len() {
-        assert(s.subrange(0, prefix_len) =~= s);
-    } else {
-        let p = s.drop_last();
-        assert(p.subrange(0, prefix_len) =~= s.subrange(0, prefix_len));
-        lemma_parse_digits_mono(p, prefix_len);
-        assert(spec_parse_digits(p) >= 0) by {
-            lemma_parse_digits_nonneg(p);
-        };
-    }
+    lemma_le_u64_roundtrip(epoch);
+    lemma_le_u32_roundtrip(seq);
+    let h = spec_header(flags, epoch, seq);
+    assert(spec_le_u64(h, 5) == epoch);
+    assert(spec_le_u32(h, 13) == seq);
 }
 
-proof fn lemma_parse_digits_nonneg(s: Seq<u8>)
+/// Proves any valid `<seg1>/<seg2>` suffix has length at least 3 (`"a/b"`).
+proof fn lemma_two_segs_min_len(tail: Seq<u8>)
     requires
-        forall|k: int| 0 <= k < s.len() ==> spec_is_digit(#[trigger] s[k]),
+        spec_valid_two_segs(tail),
     ensures
-        spec_parse_digits(s) >= 0,
-    decreases s.len(),
+        tail.len() >= 3,
 {
-    if s.len() > 0 {
-        lemma_parse_digits_nonneg(s.drop_last());
-    }
+    let s = choose|s: int|
+        0 < s < tail.len()
+            && #[trigger] tail[s] == b'/'
+            && spec_valid_seg(tail.subrange(0, s))
+            && spec_valid_seg(tail.subrange(s + 1, tail.len() as int));
+    assert(tail.subrange(0, s).len() >= 1 && tail.subrange(s + 1, tail.len() as int).len() >= 1);
+}
+
+/// Proves `DEFAULT_RESUMABLE_CHUNK` (4 MiB) satisfies Google Drive's 256 KiB alignment invariant.
+pub proof fn lemma_default_resumable_chunk_aligned()
+    ensures
+        DEFAULT_RESUMABLE_CHUNK >= RESUMABLE_CHUNK_ALIGN,
+        (DEFAULT_RESUMABLE_CHUNK as int) % (RESUMABLE_CHUNK_ALIGN as int) == 0,
+{
 }
 
 } // verus!
 
-/// Overflow-free ceiling page count shared by `parse_header` and `diff_page_indices`.
-#[cfg_attr(not(verus_keep_ghost), optimize(speed))]
-#[verus_spec(count =>
-    requires
-        spec_valid_page_size(page_size),
-        file_len <= MAX_DB_LEN,
+#[cfg(not(verus_keep_ghost))]
+pub const BLOB_ROOTS: [&str; 2] = ["attachments", "sends"];
+
+/// Checked monotonic epoch increment (never wraps, preserving AES-GCM nonce uniqueness).
+#[verus_spec(res =>
     ensures
-        count as int == spec_page_count(file_len as int, page_size as int),
-        file_len > 0 ==> (count >= 1 && (count - 1) * page_size < file_len <= count * page_size),
+        match res {
+            Some(n) => epoch < u64::MAX && n == epoch + 1,
+            None => epoch == u64::MAX,
+        }
 )]
-pub fn calc_page_count(file_len: usize, page_size: usize) -> usize {
-    if file_len == 0 {
-        return 0;
-    }
-    let count = (file_len + page_size - 1) / page_size;
+pub fn next_epoch(epoch: u64) -> Option<u64> {
+    epoch.checked_add(1)
+}
+
+/// Builds a deterministic 96-bit AES-256-GCM nonce `epoch(LE) || seq(LE)`.
+#[cfg_attr(not(verus_keep_ghost), optimize(speed))]
+#[verus_spec(nonce =>
+    ensures
+        nonce@ == spec_nonce(epoch, seq),
+)]
+pub fn make_nonce(epoch: u64, seq: u32) -> [u8; 12] {
     proof! {
         assert(
-            count >= 1
-                && ((count as int) - 1) * (page_size as int) < file_len as int
-                && file_len as int <= (count as int) * (page_size as int)
-        ) by (nonlinear_arith)
-            requires
-                page_size >= 512,
-                file_len >= 1,
-                count as int == (file_len as int + page_size as int - 1) / (page_size as int);
+            (epoch & 0xffu64) <= 0xffu64
+                && ((epoch >> 8u64) & 0xffu64) <= 0xffu64
+                && ((epoch >> 16u64) & 0xffu64) <= 0xffu64
+                && ((epoch >> 24u64) & 0xffu64) <= 0xffu64
+                && ((epoch >> 32u64) & 0xffu64) <= 0xffu64
+                && ((epoch >> 40u64) & 0xffu64) <= 0xffu64
+                && ((epoch >> 48u64) & 0xffu64) <= 0xffu64
+                && ((epoch >> 56u64) & 0xffu64) <= 0xffu64
+                && (epoch & 0xffu64) == ((epoch >> 0u64) & 0xffu64)
+        ) by (bit_vector);
+        assert(
+            (seq & 0xffu32) <= 0xffu32
+                && ((seq >> 8u32) & 0xffu32) <= 0xffu32
+                && ((seq >> 16u32) & 0xffu32) <= 0xffu32
+                && ((seq >> 24u32) & 0xffu32) <= 0xffu32
+                && (seq & 0xffu32) == ((seq >> 0u32) & 0xffu32)
+        ) by (bit_vector);
     }
-    count
+    let out = [
+        (epoch & 0xffu64) as u8,
+        ((epoch >> 8u64) & 0xffu64) as u8,
+        ((epoch >> 16u64) & 0xffu64) as u8,
+        ((epoch >> 24u64) & 0xffu64) as u8,
+        ((epoch >> 32u64) & 0xffu64) as u8,
+        ((epoch >> 40u64) & 0xffu64) as u8,
+        ((epoch >> 48u64) & 0xffu64) as u8,
+        ((epoch >> 56u64) & 0xffu64) as u8,
+        (seq & 0xffu32) as u8,
+        ((seq >> 8u32) & 0xffu32) as u8,
+        ((seq >> 16u32) & 0xffu32) as u8,
+        ((seq >> 24u32) & 0xffu32) as u8,
+    ];
+    proof! {
+        assert(out@ =~= spec_nonce(epoch, seq));
+    }
+    out
 }
 
-/// Parses SQLite header bytes `16..18` (`page_size`) and `24..28` (`changeCounter`)
-/// and validates power-of-two page bounds + overflow-free ceiling page count.
+/// Encodes the 17-byte authenticated frame header `VWD1 | flags | epoch(LE) | seq(LE)`.
 #[cfg_attr(not(verus_keep_ghost), optimize(speed))]
 #[verus_spec(res =>
     ensures
         match res {
-            Some(m) => {
-                &&& SQLITE_HEADER_MIN <= file_len <= MAX_DB_LEN
-                &&& hdr@.len() >= SQLITE_HEADER_MIN
-                &&& spec_valid_page_size(m.page_size)
-                &&& m.page_size as int == spec_decode_page_size(spec_be_u16(hdr@[16], hdr@[17]))
-                &&& m.page_count >= 1
-                &&& m.page_count as int == spec_page_count(file_len as int, m.page_size as int)
-                &&& (m.page_count - 1) * m.page_size < file_len <= m.page_count * m.page_size
-                &&& m.counter as int == spec_be_u32(hdr@[24], hdr@[25], hdr@[26], hdr@[27])
+            Some(h) => flags <= FLAG_LZ4 && h@ == spec_header(flags, epoch, seq),
+            None => flags > FLAG_LZ4,
+        }
+)]
+pub fn encode_header(flags: u8, epoch: u64, seq: u32) -> Option<[u8; FRAME_HDR_LEN]> {
+    if flags > FLAG_LZ4 {
+        return None;
+    }
+    let n = make_nonce(epoch, seq);
+    let h = [
+        FRAME_MAGIC[0], FRAME_MAGIC[1], FRAME_MAGIC[2], FRAME_MAGIC[3], flags,
+        n[0], n[1], n[2], n[3], n[4], n[5], n[6], n[7],
+        n[8], n[9], n[10], n[11],
+    ];
+    proof! {
+        assert(h@ =~= spec_header(flags, epoch, seq));
+    }
+    Some(h)
+}
+
+/// Parses and validates a 17-byte header + trailing 16-byte tag framing of an AEAD blob.
+#[cfg_attr(not(verus_keep_ghost), optimize(speed))]
+#[verus_spec(res =>
+    ensures
+        match res {
+            Some(h) => {
+                &&& frame@.len() >= FRAME_MIN_LEN
+                &&& frame@.subrange(0, 4) == FRAME_MAGIC@
+                &&& h.flags == frame@[4]
+                &&& h.flags <= FLAG_LZ4
+                &&& h.epoch == spec_le_u64(frame@, 5)
+                &&& h.seq == spec_le_u32(frame@, 13)
+                &&& h.payload_len == frame@.len() - FRAME_MIN_LEN
             }
             None => {
-                ||| file_len < SQLITE_HEADER_MIN
-                ||| file_len > MAX_DB_LEN
-                ||| hdr@.len() < SQLITE_HEADER_MIN
-                ||| !spec_valid_page_size(spec_decode_page_size(spec_be_u16(hdr@[16], hdr@[17])) as usize)
+                ||| frame@.len() < FRAME_MIN_LEN
+                ||| frame@.subrange(0, 4) != FRAME_MAGIC@
+                ||| frame@[4] > FLAG_LZ4
             }
         }
 )]
-pub fn parse_header(hdr: &[u8], file_len: usize) -> Option<DbMeta> {
-    if file_len < SQLITE_HEADER_MIN || file_len > MAX_DB_LEN || hdr.len() < SQLITE_HEADER_MIN {
+pub fn decode_header(frame: &[u8]) -> Option<FrameHeader> {
+    if frame.len() < FRAME_MIN_LEN {
         return None;
     }
-    let raw_page = (hdr[16] as usize) * 256 + (hdr[17] as usize);
-    let page_size = if raw_page == 1 { SQLITE_PAGE_SIZE } else { raw_page };
-    if page_size < 512 || (page_size & (page_size - 1)) != 0 {
+    if frame[..4] != *FRAME_MAGIC.as_slice() {
+        proof! { assert(frame@.subrange(0, 4) != FRAME_MAGIC@); }
         return None;
     }
-    let page_count = calc_page_count(file_len, page_size);
-    let counter = (hdr[24] as u32) * 16_777_216
-        + (hdr[25] as u32) * 65_536
-        + (hdr[26] as u32) * 256
-        + (hdr[27] as u32);
-    Some(DbMeta { page_size, page_count, counter })
+    proof! { assert(frame@.subrange(0, 4) =~= FRAME_MAGIC@); }
+    let flags = frame[4];
+    if flags > FLAG_LZ4 {
+        return None;
+    }
+    let b5 = frame[5] as u64;
+    let b6 = frame[6] as u64;
+    let b7 = frame[7] as u64;
+    let b8 = frame[8] as u64;
+    let b9 = frame[9] as u64;
+    let b10 = frame[10] as u64;
+    let b11 = frame[11] as u64;
+    let b12 = frame[12] as u64;
+    proof! {
+        assert(
+            b5 + (b6 << 8) + (b7 << 16) + (b8 << 24) + (b9 << 32) + (b10 << 40) + (b11 << 48) + (b12 << 56)
+                == (b5 | (b6 << 8) | (b7 << 16) | (b8 << 24) | (b9 << 32) | (b10 << 40) | (b11 << 48) | (b12 << 56))
+                && (b5 as int) + ((b6 << 8) as int) + ((b7 << 16) as int) + ((b8 << 24) as int)
+                    + ((b9 << 32) as int) + ((b10 << 40) as int) + ((b11 << 48) as int) + ((b12 << 56) as int)
+                    <= u64::MAX as int
+        ) by (bit_vector)
+            requires
+                b5 <= 0xffu64, b6 <= 0xffu64, b7 <= 0xffu64, b8 <= 0xffu64,
+                b9 <= 0xffu64, b10 <= 0xffu64, b11 <= 0xffu64, b12 <= 0xffu64;
+    }
+    let epoch = b5
+        + (b6 << 8)
+        + (b7 << 16)
+        + (b8 << 24)
+        + (b9 << 32)
+        + (b10 << 40)
+        + (b11 << 48)
+        + (b12 << 56);
+    let s0 = frame[13] as u32;
+    let s1 = frame[14] as u32;
+    let s2 = frame[15] as u32;
+    let s3 = frame[16] as u32;
+    proof! {
+        assert(
+            s0 + (s1 << 8) + (s2 << 16) + (s3 << 24)
+                == (s0 | (s1 << 8) | (s2 << 16) | (s3 << 24))
+                && (s0 as int) + ((s1 << 8) as int) + ((s2 << 16) as int) + ((s3 << 24) as int)
+                    <= u32::MAX as int
+        ) by (bit_vector)
+            requires s0 <= 0xffu32, s1 <= 0xffu32, s2 <= 0xffu32, s3 <= 0xffu32;
+    }
+    let seq = s0 + (s1 << 8) + (s2 << 16) + (s3 << 24);
+    Some(FrameHeader { flags, epoch, seq, payload_len: frame.len() - FRAME_MIN_LEN })
 }
 
-/// Fast-path skip condition: unchanged SQLite changeCounter, unchanged page count, and RSA persisted.
-#[verus_spec(skip =>
+/// Only store LZ4 output when it strictly shrinks the payload (zero expansion guarantee).
+#[verus_spec(use_lz4 =>
     ensures
-        skip <==> (last_counter == Some(meta.counter) && meta.page_count == last_pages && has_rsa),
+        use_lz4 <==> lz4_len < raw_len,
 )]
-pub fn should_skip_sync(meta: DbMeta, last_counter: Option<u32>, last_pages: usize, has_rsa: bool) -> bool {
-    matches!(last_counter, Some(c) if c == meta.counter) && meta.page_count == last_pages && has_rsa
+pub fn should_compress(raw_len: usize, lz4_len: usize) -> bool {
+    lz4_len < raw_len
 }
 
-/// Computes overflow-safe half-open byte range `[start, end)` for page `idx`.
+/// Computes the next Drive resumable upload chunk end, guaranteeing 256 KiB alignment on non-final chunks.
 #[cfg_attr(not(verus_keep_ghost), optimize(speed))]
 #[verus_spec(res =>
-    requires
-        page_size > 0,
     ensures
         match res {
-            Some((s, e)) => {
-                &&& s as int == spec_page_start(idx as int, page_size as int)
-                &&& e as int == spec_page_end(idx as int, page_size as int, total_len as int)
-                &&& s < e <= total_len
-                &&& e - s <= page_size
+            Some(end) => {
+                &&& offset < total
+                &&& max_chunk >= RESUMABLE_CHUNK_ALIGN
+                &&& offset < end <= total
+                &&& end - offset <= max_chunk
+                &&& (end < total ==> ((end - offset) % (RESUMABLE_CHUNK_ALIGN as int) == 0
+                    && end - offset == (max_chunk / RESUMABLE_CHUNK_ALIGN) * RESUMABLE_CHUNK_ALIGN))
             }
-            None => spec_page_start(idx as int, page_size as int) >= total_len as int,
+            None => offset >= total || max_chunk < RESUMABLE_CHUNK_ALIGN,
         }
 )]
-pub fn page_bounds(idx: usize, page_size: usize, total_len: usize) -> Option<(usize, usize)> {
-    let start = idx.checked_mul(page_size)?;
-    if start >= total_len {
+pub fn resumable_chunk_end(offset: usize, total: usize, max_chunk: usize) -> Option<usize> {
+    if offset >= total || max_chunk < RESUMABLE_CHUNK_ALIGN {
         return None;
     }
-    let end = start + (total_len - start).min(page_size);
+    let step = (max_chunk / RESUMABLE_CHUNK_ALIGN) * RESUMABLE_CHUNK_ALIGN;
     proof! {
-        assert((idx as int + 1) * page_size as int == start as int + page_size as int) by (nonlinear_arith)
-            requires start as int == idx as int * page_size as int;
+        assert(
+            step >= RESUMABLE_CHUNK_ALIGN
+                && step <= max_chunk
+                && (step as int) % (RESUMABLE_CHUNK_ALIGN as int) == 0
+        ) by (nonlinear_arith)
+            requires
+                max_chunk >= RESUMABLE_CHUNK_ALIGN,
+                step == (max_chunk / RESUMABLE_CHUNK_ALIGN) * RESUMABLE_CHUNK_ALIGN;
     }
-    Some((start, end))
+    let rem = total - offset;
+    if rem <= step {
+        Some(total)
+    } else {
+        Some(offset + step)
+    }
 }
 
-/// Exact SIMD-backed byte-range comparison between `disk[start..end]` and `shadow[start..end]`.
-#[cfg_attr(not(verus_keep_ghost), optimize(speed))]
-#[verus_spec(diff =>
-    requires
-        start <= end <= disk@.len(),
+/// Number of oldest backup IDs to prune so the history ring stays bounded by `max_keep`.
+#[verus_spec(n =>
     ensures
-        diff <==> spec_slice_differs(disk@, shadow@, start as int, end as int),
+        len > max_keep ==> n == len - max_keep,
+        len <= max_keep ==> n == 0,
+        len - n <= max_keep,
 )]
-pub fn slice_differs(disk: &[u8], shadow: &[u8], start: usize, end: usize) -> bool {
-    if shadow.len() < end {
-        return true;
-    }
-    let a = &disk[start..end];
-    let b = &shadow[start..end];
-    let same = *a == *b;
-    proof! {
-        assert(a@ =~= disk@.subrange(start as int, end as int));
-        assert(b@ =~= shadow@.subrange(start as int, end as int));
-        if same { assert(a@ =~= b@); }
-    }
-    !same
+pub fn prune_count(len: usize, max_keep: usize) -> usize {
+    len.saturating_sub(max_keep)
 }
 
-/// Branchless half-open range `[start, end)` of stale page indices to delete when DB shrinks.
-#[verus_spec(r =>
+/// Periodic Drive orphan sweep trigger (every `ORPHAN_SWEEP_INTERVAL` epochs, never at 0).
+#[verus_spec(sweep =>
     ensures
-        r.0 <= r.1,
-        new_pages < old_pages ==> (r.0 == new_pages && r.1 == old_pages),
-        new_pages >= old_pages ==> r.0 == r.1,
-        r.0 < r.1 ==> (new_pages <= r.0 && r.1 <= old_pages),
+        sweep <==> (epoch > 0 && epoch % ORPHAN_SWEEP_INTERVAL == 0),
 )]
-pub fn stale_page_range(old_pages: usize, new_pages: usize) -> (usize, usize) {
-    (new_pages.min(old_pages), old_pages)
-}
-
-/// Total, bi-directionally specified hydration placement of decoded page `idx` into `shadow`.
-#[cfg_attr(not(verus_keep_ghost), optimize(speed))]
-#[verus_spec(ok =>
-    ensures
-        ok <==> (page_size > 0
-            && page@.len() <= page_size
-            && (idx as int) * (page_size as int) + page@.len() <= usize::MAX as int),
-        ok ==> {
-            let off = idx as int * page_size as int;
-            let end = off + page@.len();
-            &&& final(shadow)@.len() >= end
-            &&& final(shadow)@.len() >= old(shadow)@.len()
-            &&& final(shadow)@.subrange(off, end) == page@
-            &&& (forall|k: int| 0 <= k < old(shadow)@.len() && (k < off || k >= end)
-                ==> final(shadow)@[k] == old(shadow)@[k])
-            &&& (forall|k: int| old(shadow)@.len() <= k < off ==> final(shadow)@[k] == 0u8)
-        },
-        !ok ==> final(shadow)@ == old(shadow)@,
-)]
-pub fn place_hydrated_page(shadow: &mut Vec<u8>, idx: usize, page_size: usize, page: &[u8]) -> bool {
-    if page_size == 0 || page.len() > page_size {
-        return false;
-    }
-    let Some(off) = idx.checked_mul(page_size) else {
-        return false;
-    };
-    let Some(end) = off.checked_add(page.len()) else {
-        return false;
-    };
-    shadow.resize(shadow.len().max(end), 0);
-    shadow.as_mut_slice()[off..end].copy_from_slice(page);
-    true
+pub fn should_sweep_orphans(epoch: u64) -> bool {
+    epoch > 0 && epoch % ORPHAN_SWEEP_INTERVAL == 0
 }
 
 /// Monotonic auto-lock state machine: once locked, never unlocks; respawns at most once when unoverridden.
@@ -353,228 +500,214 @@ pub fn transition_lock(was_locked: bool, lock_on_write: bool, has_signups_overri
     }
 }
 
-/// Overflow-safe decimal digit accumulator used by `classify_doc_name`.
-#[verus_spec(res =>
+#[verus_spec(ok =>
     ensures
-        match res {
-            Some(v) => spec_is_digit(b) && v as int == (acc as int) * 10 + (b - b'0') as int,
-            None => !spec_is_digit(b) || (acc as int) * 10 + (b - b'0') as int > usize::MAX as int,
-        }
+        ok <==> spec_is_safe_seg_byte(b),
 )]
-pub fn push_decimal_digit(acc: usize, b: u8) -> Option<usize> {
-    let digit = b.checked_sub(b'0')?;
-    if digit > 9 {
-        return None;
-    }
-    acc.checked_mul(10)?.checked_add(digit as usize)
+pub fn is_safe_seg_byte(b: u8) -> bool {
+    (b'0' <= b && b <= b'9')
+        || (b'A' <= b && b <= b'Z')
+        || (b'a' <= b && b <= b'z')
+        || b == b'-'
+        || b == b'_'
+        || b == b'.'
 }
 
-/// Extracts trailing decimal bytes after a `'p'` document prefix (e.g. `b"p42"` -> `Some(b"42")`).
-#[verus_spec(res =>
-    ensures
-        match res {
-            Some(d) => seg@.len() >= 2 && seg@[0] == b'p' && d@ == seg@.subrange(1, seg@.len() as int),
-            None => seg@.len() < 2 || seg@[0] != b'p',
-        }
-)]
-pub fn page_digits_slice(seg: &[u8]) -> Option<&[u8]> {
-    if seg.len() < 2 || seg[0] != b'p' {
-        return None;
-    }
-    Some(&seg[1..])
-}
-
-/// Classifies fixed document IDs (`"head"`, `"rsa"`) without allocating.
-#[verus_spec(res =>
-    ensures
-        match res {
-            Some(DocKind::Head) => seg@ == seq![b'h', b'e', b'a', b'd'],
-            Some(DocKind::Rsa) => seg@ == seq![b'r', b's', b'a'],
-            None => seg@ != seq![b'h', b'e', b'a', b'd'] && seg@ != seq![b'r', b's', b'a'],
-            _ => false,
-        }
-)]
-pub fn classify_fixed_doc(seg: &[u8]) -> Option<DocKind> {
-    let head = [b'h', b'e', b'a', b'd'];
-    let rsa = [b'r', b's', b'a'];
-    if *seg == *head.as_slice() {
-        proof! { assert(seg@ =~= seq![b'h', b'e', b'a', b'd']); }
-        Some(DocKind::Head)
-    } else if *seg == *rsa.as_slice() {
-        proof! { assert(seg@ =~= seq![b'r', b's', b'a']); }
-        Some(DocKind::Rsa)
-    } else {
-        proof! {
-            if seg@ == seq![b'h', b'e', b'a', b'd'] { assert(seg@ =~= head@); }
-            if seg@ == seq![b'r', b's', b'a'] { assert(seg@ =~= rsa@); }
-        }
-        None
-    }
-}
-
-/// Scans all pages of `disk` against `shadow` and returns the strictly sorted list of dirty page indices.
-/// Proves bounds, strict ordering (no duplicates), soundness (no wasted writes), and completeness (zero data loss).
+/// Validates a single path segment: non-empty, safe ASCII filename chars only, and neither `.` nor `..`.
 #[cfg_attr(not(verus_keep_ghost), optimize(speed))]
-#[verus_spec(dirty =>
-    requires
-        spec_valid_page_size(page_size),
-        disk@.len() <= MAX_DB_LEN,
+#[verus_spec(ok =>
     ensures
-        forall|j: int| 0 <= j < dirty@.len() ==>
-            (dirty@[j] as int) < spec_page_count(disk@.len() as int, page_size as int),
-        forall|a: int, b: int| 0 <= a < b < dirty@.len() ==> dirty@[a] < dirty@[b],
-        forall|j: int| 0 <= j < dirty@.len() ==>
-            spec_page_differs(disk@, shadow@, #[trigger] dirty@[j] as int, page_size as int),
-        forall|i: int| 0 <= i < spec_page_count(disk@.len() as int, page_size as int)
-            && spec_page_differs(disk@, shadow@, i, page_size as int)
-            ==> dirty@.contains(i as usize),
+        ok <==> spec_valid_seg(seg@),
 )]
-pub fn diff_page_indices(disk: &[u8], shadow: &[u8], page_size: usize) -> Vec<usize> {
-    let total = disk.len();
-    let page_count = calc_page_count(total, page_size);
-    let mut dirty = Vec::new();
+pub fn is_valid_seg(seg: &[u8]) -> bool {
+    if seg.is_empty() {
+        return false;
+    }
+    if seg.len() == 1 && seg[0] == b'.' {
+        proof! { assert(seg@ =~= seq![b'.']); }
+        return false;
+    }
+    if seg.len() == 2 && seg[0] == b'.' && seg[1] == b'.' {
+        proof! { assert(seg@ =~= seq![b'.', b'.']); }
+        return false;
+    }
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant
-            spec_valid_page_size(page_size),
-            total == disk@.len(),
-            total <= MAX_DB_LEN,
-            page_count as int == spec_page_count(total as int, page_size as int),
-            forall|j: int| 0 <= j < dirty@.len() ==> (dirty@[j] as int) < i as int,
-            forall|a: int, b: int| 0 <= a < b < dirty@.len() ==> dirty@[a] < dirty@[b],
-            forall|j: int| 0 <= j < dirty@.len() ==>
-                spec_page_differs(disk@, shadow@, #[trigger] dirty@[j] as int, page_size as int),
-            forall|p: int| 0 <= p < i as int && spec_page_differs(disk@, shadow@, p, page_size as int)
-                ==> dirty@.contains(p as usize),
+            forall|k: int| 0 <= k < i as int ==> spec_is_safe_seg_byte(#[trigger] seg@[k]),
     ))]
-    for i in 0..page_count {
-        proof! {
-            assert((i as int) * (page_size as int) < total as int) by (nonlinear_arith)
-                requires
-                    page_size >= 512,
-                    total >= 1,
-                    page_count as int == (total as int + page_size as int - 1) / (page_size as int),
-                    0 <= i < page_count;
-        }
-        let Some((start, end)) = page_bounds(i, page_size, total) else {
-            proof! { assert(false); }
-            return dirty;
-        };
-        if slice_differs(disk, shadow, start, end) {
-            proof_decl! { let ghost prev = dirty@; }
-            dirty.push(i);
-            proof! {
-                assert(dirty@[dirty@.len() - 1] == i);
-                assert(dirty@.contains(i));
-                assert forall|p: int| 0 <= p < i as int && #[trigger] prev.contains(p as usize)
-                    implies dirty@.contains(p as usize)
-                by {
-                    let j = choose|j: int| 0 <= j < prev.len() && prev[j] == p as usize;
-                    assert(dirty@[j] == p as usize);
-                }
-            }
+    for i in 0..seg.len() {
+        if !is_safe_seg_byte(seg[i]) {
+            return false;
         }
     }
-    dirty
+    true
 }
 
-/// Classifies a Firestore document path (`.../head`, `.../rsa`, `.../p<idx>`) on raw UTF-8 bytes
-/// with complete bi-directional soundness, completeness, and overflow-safe decimal parsing.
 #[cfg_attr(not(verus_keep_ghost), optimize(speed))]
-#[verus_spec(kind =>
+#[verus_spec(ok =>
     ensures
-        ({
-            let start = spec_last_segment_start(full_name@);
-            let seg = full_name@.subrange(start, full_name@.len() as int);
-            match kind {
-                DocKind::Head => seg == seq![b'h', b'e', b'a', b'd'],
-                DocKind::Rsa => seg == seq![b'r', b's', b'a'],
-                DocKind::Page(n) => {
-                    &&& seg.len() >= 2
-                    &&& seg[0] == b'p'
-                    &&& (forall|k: int| 1 <= k < seg.len() ==> spec_is_digit(#[trigger] seg[k]))
-                    &&& n as int == spec_parse_digits(seg.subrange(1, seg.len() as int))
-                }
-                DocKind::Other => {
-                    &&& seg != seq![b'h', b'e', b'a', b'd']
-                    &&& seg != seq![b'r', b's', b'a']
-                    &&& (seg.len() < 2
-                        || seg[0] != b'p'
-                        || (exists|k: int| 1 <= k < seg.len() && !spec_is_digit(#[trigger] seg[k]))
-                        || spec_parse_digits(seg.subrange(1, seg.len() as int)) > usize::MAX as int)
-                }
-            }
-        }),
+        ok <==> spec_valid_two_segs(tail@),
 )]
-pub fn classify_doc_name(full_name: &[u8]) -> DocKind {
-    let mut start = 0;
+fn is_valid_two_segs(tail: &[u8]) -> bool {
+    let mut slash = tail.len();
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant
-            0 <= start <= i,
-            start as int == spec_last_segment_start(full_name@.subrange(0, i as int)),
+            slash <= tail@.len(),
+            slash < tail@.len() ==> (slash < i && tail@[slash as int] == b'/' && forall|k: int| (slash as int) < k < (i as int) ==> #[trigger] tail@[k] != b'/'),
+            slash == tail@.len() ==> forall|k: int| 0 <= k < i as int ==> #[trigger] tail@[k] != b'/',
     ))]
-    for i in 0..full_name.len() {
-        proof! {
-            let next = full_name@.subrange(0, (i + 1) as int);
-            assert(next.drop_last() =~= full_name@.subrange(0, i as int));
-            assert(next.last() == full_name@[i as int]);
-        }
-        if full_name[i] == b'/' {
-            start = i + 1;
+    for i in 0..tail.len() {
+        if tail[i] == b'/' {
+            slash = i;
         }
     }
-    let seg = &full_name[start..];
+    if slash == 0 || slash >= tail.len() {
+        proof! {
+            if slash == 0 && tail@.len() > 0 {
+                assert(tail@[0] == b'/');
+                assert forall|s: int| 0 < s < tail@.len() && #[trigger] tail@[s] == b'/' implies false by {};
+            }
+        }
+        return false;
+    }
+    let a = &tail[..slash];
+    let b = &tail[slash + 1..];
+    let ok = is_valid_seg(a) && is_valid_seg(b);
     proof! {
-        assert(full_name@.subrange(0, full_name@.len() as int) =~= full_name@);
-        assert(seg@ =~= full_name@.subrange(start as int, full_name@.len() as int));
-    }
-    if let Some(fixed) = classify_fixed_doc(seg) {
-        return fixed;
-    }
-    let Some(digits) = page_digits_slice(seg) else {
-        return DocKind::Other;
-    };
-    let mut acc = 0;
-    proof! { assert(digits@.subrange(0, 0).len() == 0); }
-    #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant
-            start as int == spec_last_segment_start(full_name@),
-            seg@ == full_name@.subrange(start as int, full_name@.len() as int),
-            seg@.len() >= 2 && seg@[0] == b'p',
-            digits@ == seg@.subrange(1, seg@.len() as int),
-            seg@ != seq![b'h', b'e', b'a', b'd'],
-            seg@ != seq![b'r', b's', b'a'],
-            forall|k: int| 0 <= k < i as int ==> spec_is_digit(#[trigger] digits@[k]),
-            acc as int == spec_parse_digits(digits@.subrange(0, i as int)),
-    ))]
-    for i in 0..digits.len() {
-        let Some(next) = push_decimal_digit(acc, digits[i]) else {
-            proof! {
-                if !spec_is_digit(digits@[i as int]) {
-                    assert(seg@[i as int + 1] == digits@[i as int]);
-                } else if forall|k: int| 1 <= k < seg@.len() ==> spec_is_digit(#[trigger] seg@[k]) {
-                    assert forall|k: int| 0 <= k < digits@.len() implies spec_is_digit(#[trigger] digits@[k]) by {
-                        assert(digits@[k] == seg@[k + 1]);
-                    };
-                    let pref = digits@.subrange(0, (i + 1) as int);
-                    assert(pref.drop_last() =~= digits@.subrange(0, i as int));
-                    assert(pref.last() == digits@[i as int]);
-                    lemma_parse_digits_mono(digits@, (i + 1) as int);
+        assert(a@ =~= tail@.subrange(0, slash as int));
+        assert(b@ =~= tail@.subrange(slash as int + 1, tail@.len() as int));
+        if !ok {
+            assert forall|s: int| 0 < s < tail@.len() && #[trigger] tail@[s] == b'/'
+                implies !(spec_valid_seg(tail@.subrange(0, s)) && spec_valid_seg(tail@.subrange(s + 1, tail@.len() as int)))
+            by {
+                if s < slash as int {
+                    assert(tail@.subrange(s + 1, tail@.len() as int)[slash as int - s - 1] == b'/');
+                    assert(!spec_is_safe_seg_byte(b'/'));
                 }
-            }
-            return DocKind::Other;
-        };
-        proof! {
-            let s_next = digits@.subrange(0, (i + 1) as int);
-            assert(s_next.drop_last() =~= digits@.subrange(0, i as int));
-            assert(s_next.last() == digits@[i as int]);
+            };
         }
-        acc = next;
+    }
+    ok
+}
+
+/// Validates a relative Drive-backed blob path (`attachments/<id>/<id>` or `sends/<id>/<id>`),
+/// proving directory traversal (`..`, `.`, `\0`, extra `/`, or other roots) is impossible.
+#[cfg_attr(not(verus_keep_ghost), optimize(speed))]
+#[verus_spec(ok =>
+    ensures
+        ok <==> spec_valid_blob_key(key@),
+)]
+pub fn is_valid_blob_key(key: &[u8]) -> bool {
+    if key.len() >= ATT_MIN_KEY_LEN && key[..ATT_PREFIX_LEN] == *ATT_PREFIX.as_slice() {
+        let tail = &key[ATT_PREFIX_LEN..];
+        let ok = is_valid_two_segs(tail);
+        proof! {
+            assert(key@.subrange(0, ATT_PREFIX_LEN as int) =~= spec_prefix_att());
+            assert(tail@ =~= key@.subrange(ATT_PREFIX_LEN as int, key@.len() as int));
+            assert(key@[0] == b'a');
+        }
+        return ok;
+    }
+    if key.len() >= SENDS_MIN_KEY_LEN && key[..SENDS_PREFIX_LEN] == *SENDS_PREFIX.as_slice() {
+        let tail = &key[SENDS_PREFIX_LEN..];
+        let ok = is_valid_two_segs(tail);
+        proof! {
+            assert(key@.subrange(0, SENDS_PREFIX_LEN as int) =~= spec_prefix_sends());
+            assert(tail@ =~= key@.subrange(SENDS_PREFIX_LEN as int, key@.len() as int));
+            assert(key@[0] == b's');
+        }
+        return ok;
     }
     proof! {
-        assert(digits@.subrange(0, digits@.len() as int) =~= digits@);
-        assert forall|k: int| 1 <= k < seg@.len() implies spec_is_digit(#[trigger] seg@[k]) by {
-            assert(seg@[k] == digits@[k - 1]);
-        };
+        if key@.len() > ATT_PREFIX_LEN && key@.subrange(0, ATT_PREFIX_LEN as int) == spec_prefix_att() {
+            assert(key@.subrange(0, ATT_PREFIX_LEN as int) =~= ATT_PREFIX@);
+            if spec_valid_two_segs(key@.subrange(ATT_PREFIX_LEN as int, key@.len() as int)) {
+                lemma_two_segs_min_len(key@.subrange(ATT_PREFIX_LEN as int, key@.len() as int));
+            }
+        }
+        if key@.len() > SENDS_PREFIX_LEN && key@.subrange(0, SENDS_PREFIX_LEN as int) == spec_prefix_sends() {
+            assert(key@.subrange(0, SENDS_PREFIX_LEN as int) =~= SENDS_PREFIX@);
+            if spec_valid_two_segs(key@.subrange(SENDS_PREFIX_LEN as int, key@.len() as int)) {
+                lemma_two_segs_min_len(key@.subrange(SENDS_PREFIX_LEN as int, key@.len() as int));
+            }
+        }
     }
-    DocKind::Page(acc)
+    false
+}
+
+/// Maps Vaultwarden 1.38.0 blob download URI paths directly to validated relative disk keys:
+/// - `/attachments/<cid>/<fid>` -> `Some("attachments/<cid>/<fid>")`
+/// - `/api/sends/<sid>/<fid>` -> `Some("sends/<sid>/<fid>")`
+///
+/// Rejects all other routes and any traversal path.
+#[cfg_attr(not(verus_keep_ghost), optimize(speed))]
+#[verus_spec(res =>
+    ensures
+        match res {
+            Some(k) => {
+                &&& spec_valid_blob_key(k@)
+                &&& ((path@.len() > ATT_ROUTE_LEN && path@[0] == b'/' && k@ == path@.subrange(1, path@.len() as int) && k@.subrange(0, ATT_PREFIX_LEN as int) == spec_prefix_att())
+                    || (path@.len() > SENDS_ROUTE_LEN && path@.subrange(0, 5) == seq![b'/', b'a', b'p', b'i', b'/'] && k@ == path@.subrange(5, path@.len() as int) && k@.subrange(0, SENDS_PREFIX_LEN as int) == spec_prefix_sends()))
+            }
+            None => {
+                &&& !(path@.len() > ATT_ROUTE_LEN && path@[0] == b'/' && path@.subrange(1, ATT_ROUTE_LEN as int) == spec_prefix_att() && spec_valid_blob_key(path@.subrange(1, path@.len() as int)))
+                &&& !(path@.len() > SENDS_ROUTE_LEN && path@.subrange(0, 5) == seq![b'/', b'a', b'p', b'i', b'/'] && path@.subrange(5, SENDS_ROUTE_LEN as int) == spec_prefix_sends() && spec_valid_blob_key(path@.subrange(5, path@.len() as int)))
+            }
+        }
+)]
+pub fn blob_key_from_path(path: &[u8]) -> Option<&[u8]> {
+    if path.len() >= ATT_MIN_ROUTE_LEN && path[..ATT_ROUTE_LEN] == *ATT_ROUTE.as_slice() {
+        if is_valid_two_segs(&path[ATT_ROUTE_LEN..]) {
+            let rel = &path[1..];
+            proof! {
+                assert(rel@ =~= path@.subrange(1, path@.len() as int));
+                assert(rel@.subrange(0, ATT_PREFIX_LEN as int) =~= spec_prefix_att());
+                assert(rel@.subrange(ATT_PREFIX_LEN as int, rel@.len() as int) =~= path@.subrange(ATT_ROUTE_LEN as int, path@.len() as int));
+            }
+            return Some(rel);
+        }
+        proof! {
+            let rel = path@.subrange(1, path@.len() as int);
+            assert(rel.subrange(ATT_PREFIX_LEN as int, rel.len() as int) =~= path@.subrange(ATT_ROUTE_LEN as int, path@.len() as int));
+            assert(path@[1] == b'a' && path@[2] == b't');
+        }
+        return None;
+    }
+    if path.len() >= SENDS_MIN_ROUTE_LEN && path[..SENDS_ROUTE_LEN] == *SENDS_ROUTE.as_slice() {
+        if is_valid_two_segs(&path[SENDS_ROUTE_LEN..]) {
+            let rel = &path[5..];
+            proof! {
+                assert(path@.subrange(0, 5) =~= seq![b'/', b'a', b'p', b'i', b'/']);
+                assert(rel@ =~= path@.subrange(5, path@.len() as int));
+                assert(rel@.subrange(0, SENDS_PREFIX_LEN as int) =~= spec_prefix_sends());
+                assert(rel@.subrange(SENDS_PREFIX_LEN as int, rel@.len() as int) =~= path@.subrange(SENDS_ROUTE_LEN as int, path@.len() as int));
+            }
+            return Some(rel);
+        }
+        proof! {
+            let rel = path@.subrange(5, path@.len() as int);
+            assert(rel.subrange(SENDS_PREFIX_LEN as int, rel.len() as int) =~= path@.subrange(SENDS_ROUTE_LEN as int, path@.len() as int));
+            assert(path@[1] == b'a' && path@[2] == b'p');
+        }
+        return None;
+    }
+    proof! {
+        if path@.len() > ATT_ROUTE_LEN && path@[0] == b'/' && path@.subrange(1, ATT_ROUTE_LEN as int) == spec_prefix_att() {
+            assert(path@.subrange(0, ATT_ROUTE_LEN as int) =~= ATT_ROUTE@);
+            let rel = path@.subrange(1, path@.len() as int);
+            if spec_valid_blob_key(rel) {
+                assert(rel[0] == b'a');
+                lemma_two_segs_min_len(rel.subrange(ATT_PREFIX_LEN as int, rel.len() as int));
+            }
+        }
+        if path@.len() > SENDS_ROUTE_LEN && path@.subrange(0, 5) == seq![b'/', b'a', b'p', b'i', b'/'] && path@.subrange(5, SENDS_ROUTE_LEN as int) == spec_prefix_sends() {
+            assert(path@.subrange(0, SENDS_ROUTE_LEN as int) =~= SENDS_ROUTE@);
+            let rel = path@.subrange(5, path@.len() as int);
+            if spec_valid_blob_key(rel) {
+                assert(rel[0] == b's');
+                lemma_two_segs_min_len(rel.subrange(SENDS_PREFIX_LEN as int, rel.len() as int));
+            }
+        }
+    }
+    None
 }

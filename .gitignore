@@ -6,3 +6,4 @@
 /.firebaserc
 /result
 /result-*
+/mutants*.out*

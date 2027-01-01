@@ -1,174 +1,224 @@
 use vw_core::{
-    DbMeta, DocKind, LockTransition, MAX_DB_LEN, SQLITE_64K_SEED, SQLITE_HEADER_MIN,
-    SQLITE_PAGE_SIZE, calc_page_count, classify_doc_name, diff_page_indices, page_bounds,
-    page_digits_slice, parse_header, place_hydrated_page, should_skip_sync, slice_differs,
-    stale_page_range, transition_lock,
+    DEFAULT_RESUMABLE_CHUNK, FLAG_LZ4, FLAG_RAW, FRAME_HDR_LEN, FRAME_MAGIC, FRAME_MIN_LEN,
+    FRAME_TAG_LEN, FrameHeader, LockTransition, MAX_PREV_DBS, MULTIPART_MAX_BYTES,
+    ORPHAN_SWEEP_INTERVAL, RESUMABLE_CHUNK_ALIGN, blob_key_from_path, decode_header, encode_header,
+    is_safe_seg_byte, is_valid_blob_key, is_valid_seg, make_nonce, next_epoch, prune_count,
+    resumable_chunk_end, should_compress, should_sweep_orphans, transition_lock,
 };
 
 #[test]
-fn seed_header_is_exact_sqlite3_64k_format() {
-    let hdr = SQLITE_64K_SEED;
-    assert_eq!(&hdr[..16], b"SQLite format 3\0");
-    assert_eq!(hdr[16], 0);
-    assert_eq!(hdr[17], 1);
-    assert_eq!(hdr[18], 1);
-    assert_eq!(hdr[19], 1);
-    assert_eq!(hdr[20], 0);
-    assert_eq!(hdr[21], 64);
-    assert_eq!(hdr[22], 32);
-    assert_eq!(hdr[23], 32);
-    assert_eq!(&hdr[24..28], &[0, 0, 0, 0]);
-    assert_eq!(hdr[31], 1);
-    assert_eq!(hdr[47], 4);
-    assert_eq!(hdr[59], 1);
-    assert_eq!(hdr[100], 0x0d);
-    assert_eq!(parse_header(&hdr, SQLITE_PAGE_SIZE), Some(DbMeta { page_size: 65536, page_count: 1, counter: 0 }));
+fn constants_and_epoch_increment() {
+    assert_eq!(FRAME_MAGIC, *b"VWD1");
+    assert_eq!(FRAME_HDR_LEN, 17);
+    assert_eq!(FRAME_TAG_LEN, 16);
+    assert_eq!(FRAME_MIN_LEN, 33);
+    assert_eq!(FLAG_RAW, 0);
+    assert_eq!(FLAG_LZ4, 1);
+    assert_eq!(MAX_PREV_DBS, 3);
+    assert_eq!(MULTIPART_MAX_BYTES, 5 * 1024 * 1024);
+    assert_eq!(RESUMABLE_CHUNK_ALIGN, 262_144);
+    assert_eq!(DEFAULT_RESUMABLE_CHUNK, 4_194_304);
+    assert_eq!(ORPHAN_SWEEP_INTERVAL, 64);
+
+    assert_eq!(next_epoch(0), Some(1));
+    assert_eq!(next_epoch(41), Some(42));
+    assert_eq!(next_epoch(u64::MAX - 1), Some(u64::MAX));
+    assert_eq!(next_epoch(u64::MAX), None);
 }
 
 #[test]
-fn parse_header_validates_all_powers_of_two_boundaries_and_counter() {
-    let hdr = SQLITE_64K_SEED;
-    assert_eq!(parse_header(&hdr[..SQLITE_HEADER_MIN - 1], 65536), None);
-    assert_eq!(parse_header(&hdr, SQLITE_HEADER_MIN - 1), None);
-    assert_eq!(parse_header(&hdr, MAX_DB_LEN + 1), None);
-    assert_eq!(parse_header(&hdr, MAX_DB_LEN).unwrap().page_count, MAX_DB_LEN.div_ceil(65536));
-    assert_eq!(parse_header(&hdr, SQLITE_HEADER_MIN).unwrap().page_count, 1);
-    assert_eq!(parse_header(&hdr, 65536).unwrap().page_count, 1);
-    assert_eq!(parse_header(&hdr, 65537).unwrap().page_count, 2);
+fn nonce_and_header_encoding_decoding_every_byte() {
+    let epoch = 0x0102_0304_0506_0708u64;
+    let seq = 0x1122_3344u32;
+    let n = make_nonce(epoch, seq);
+    assert_eq!(n, [0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, 0x44, 0x33, 0x22, 0x11]);
 
-    for &(raw, expected) in &[
-        (512u16, 512usize), (1024, 1024), (2048, 2048), (4096, 4096),
-        (8192, 8192), (16384, 16384), (32768, 32768), (1, 65536),
-    ] {
-        let mut h = [0u8; 32];
-        h[16..18].copy_from_slice(&raw.to_be_bytes());
-        h[24..28].copy_from_slice(&0x1234_5678u32.to_be_bytes());
-        assert_eq!(parse_header(&h, expected * 2 + 1), Some(DbMeta { page_size: expected, page_count: 3, counter: 0x1234_5678 }));
+    // Check high-bit bytes individually to kill shift/mask/or mutations
+    for shift in 0..8u32 {
+        let e = 0xa5u64 << (shift * 8);
+        let nn = make_nonce(e, 0);
+        let mut expected = [0u8; 12];
+        expected[shift as usize] = 0xa5;
+        assert_eq!(nn, expected);
+    }
+    for shift in 0..4u32 {
+        let s = 0x5au32 << (shift * 8);
+        let nn = make_nonce(0, s);
+        let mut expected = [0u8; 12];
+        expected[8 + shift as usize] = 0x5a;
+        assert_eq!(nn, expected);
     }
 
-    for raw in [0u16, 2, 256, 511, 513, 4095, 4097, 65535] {
-        let mut h = [0u8; 32];
-        h[16..18].copy_from_slice(&raw.to_be_bytes());
-        assert_eq!(parse_header(&h, 65536), None, "raw {raw} should fail");
+    assert_eq!(encode_header(FLAG_LZ4 + 1, 1, 0), None);
+    assert_eq!(encode_header(255, 1, 0), None);
+
+    for flags in [FLAG_RAW, FLAG_LZ4] {
+        let hdr = encode_header(flags, epoch, seq).unwrap();
+        assert_eq!(&hdr[..4], b"VWD1");
+        assert_eq!(hdr[4], flags);
+        assert_eq!(&hdr[5..17], &n);
+
+        // Minimum frame (0-byte payload + 16-byte tag)
+        let mut min_frame = hdr.to_vec();
+        min_frame.extend_from_slice(&[0u8; FRAME_TAG_LEN]);
+        assert_eq!(min_frame.len(), FRAME_MIN_LEN);
+        assert_eq!(
+            decode_header(&min_frame),
+            Some(FrameHeader { flags, epoch, seq, payload_len: 0 })
+        );
+
+        // Non-empty payload
+        let mut frame = hdr.to_vec();
+        frame.extend_from_slice(&[0xaa; 5]);
+        frame.extend_from_slice(&[0xbb; FRAME_TAG_LEN]);
+        assert_eq!(
+            decode_header(&frame),
+            Some(FrameHeader { flags, epoch, seq, payload_len: 5 })
+        );
+
+        // Too short by 1 byte
+        assert_eq!(decode_header(&min_frame[..FRAME_MIN_LEN - 1]), None);
+
+        // Corrupt each magic byte individually
+        for i in 0..4 {
+            let mut bad = min_frame.clone();
+            bad[i] ^= 1;
+            assert_eq!(decode_header(&bad), None);
+        }
+        // Invalid flags byte
+        let mut bad_flag = min_frame.clone();
+        bad_flag[4] = 2;
+        assert_eq!(decode_header(&bad_flag), None);
+    }
+
+    // Distinct single-bit epoch & seq decode checks
+    for shift in 0..8u32 {
+        let e = 0x81u64 << (shift * 8);
+        let mut f = encode_header(FLAG_RAW, e, 0).unwrap().to_vec();
+        f.extend_from_slice(&[0u8; FRAME_TAG_LEN]);
+        assert_eq!(decode_header(&f).unwrap().epoch, e);
+    }
+    for shift in 0..4u32 {
+        let s = 0x81u32 << (shift * 8);
+        let mut f = encode_header(FLAG_RAW, 0, s).unwrap().to_vec();
+        f.extend_from_slice(&[0u8; FRAME_TAG_LEN]);
+        assert_eq!(decode_header(&f).unwrap().seq, s);
     }
 }
 
 #[test]
-fn should_skip_sync_checks_every_predicate() {
-    let m = DbMeta { page_size: 65536, page_count: 3, counter: 7 };
-    assert!(should_skip_sync(m, Some(7), 3, true));
-    assert!(!should_skip_sync(m, None, 3, true));
-    assert!(!should_skip_sync(m, Some(6), 3, true));
-    assert!(!should_skip_sync(m, Some(7), 2, true));
-    assert!(!should_skip_sync(m, Some(7), 3, false));
-}
+fn compression_chunking_pruning_sweep_and_lock() {
+    assert!(should_compress(100, 99));
+    assert!(!should_compress(100, 100));
+    assert!(!should_compress(100, 101));
 
-#[test]
-fn page_bounds_handles_full_tail_oob_and_overflow() {
-    assert_eq!(page_bounds(0, 512, 1200), Some((0, 512)));
-    assert_eq!(page_bounds(1, 512, 1200), Some((512, 1024)));
-    assert_eq!(page_bounds(2, 512, 1200), Some((1024, 1200)));
-    assert_eq!(page_bounds(3, 512, 1200), None);
-    assert_eq!(page_bounds(0, 512, 0), None);
-    assert_eq!(page_bounds(usize::MAX, 512, 1200), None);
-}
+    // resumable_chunk_end boundaries
+    assert_eq!(resumable_chunk_end(0, 0, RESUMABLE_CHUNK_ALIGN), None);
+    assert_eq!(resumable_chunk_end(10, 10, RESUMABLE_CHUNK_ALIGN), None);
+    assert_eq!(resumable_chunk_end(11, 10, RESUMABLE_CHUNK_ALIGN), None);
+    assert_eq!(resumable_chunk_end(0, 100, RESUMABLE_CHUNK_ALIGN - 1), None);
 
-#[test]
-fn slice_differs_and_diff_page_indices_cover_edges() {
-    let a = vec![1u8; 1024];
-    let mut b = vec![1u8; 1024];
-    assert!(!slice_differs(&a, &b, 0, 512));
-    assert!(!slice_differs(&a, &b, 512, 1024));
-    assert!(slice_differs(&a, &b[..511], 0, 512));
-    b[0] = 2;
-    assert!(slice_differs(&a, &b, 0, 512));
-    b[0] = 1;
-    b[511] = 2;
-    assert!(slice_differs(&a, &b, 0, 512));
-    assert!(!slice_differs(&a, &b, 512, 1024));
+    // Fits in single chunk (rem <= step)
+    assert_eq!(resumable_chunk_end(0, 100, RESUMABLE_CHUNK_ALIGN), Some(100));
+    assert_eq!(resumable_chunk_end(0, RESUMABLE_CHUNK_ALIGN, RESUMABLE_CHUNK_ALIGN), Some(RESUMABLE_CHUNK_ALIGN));
+    assert_eq!(
+        resumable_chunk_end(RESUMABLE_CHUNK_ALIGN, 2 * RESUMABLE_CHUNK_ALIGN, RESUMABLE_CHUNK_ALIGN),
+        Some(2 * RESUMABLE_CHUNK_ALIGN)
+    );
 
-    assert_eq!(diff_page_indices(&[], &[], 512), Vec::<usize>::new());
-    let disk = vec![0xAAu8; 512 * 3 + 100];
-    let mut shadow = disk.clone();
-    assert_eq!(diff_page_indices(&disk, &shadow, 512), Vec::<usize>::new());
-    shadow[512 + 10] = 0xBB;
-    shadow[512 * 3 + 99] = 0xCC;
-    assert_eq!(diff_page_indices(&disk, &shadow, 512), vec![1, 3]);
-    assert_eq!(diff_page_indices(&disk, &disk[..512], 512), vec![1, 2, 3]);
-}
+    // Unaligned max_chunk rounds down to exact 256 KiB multiple
+    let max_c = 2 * RESUMABLE_CHUNK_ALIGN + 12345;
+    let total = 3 * RESUMABLE_CHUNK_ALIGN + 7;
+    assert_eq!(resumable_chunk_end(0, total, max_c), Some(2 * RESUMABLE_CHUNK_ALIGN));
+    assert_eq!(resumable_chunk_end(2 * RESUMABLE_CHUNK_ALIGN, total, max_c), Some(total));
 
-#[test]
-fn stale_page_range_shrink_same_and_grow() {
-    assert_eq!(stale_page_range(5, 2), (2, 5));
-    let (s, e) = stale_page_range(5, 5);
-    assert_eq!(s, e);
-    let (s, e) = stale_page_range(2, 5);
-    assert_eq!(s, e);
-    assert_eq!(stale_page_range(0, 0), (0, 0));
-}
+    // prune_count
+    assert_eq!(prune_count(0, 3), 0);
+    assert_eq!(prune_count(3, 3), 0);
+    assert_eq!(prune_count(4, 3), 1);
+    assert_eq!(prune_count(7, 3), 4);
 
-#[test]
-fn place_hydrated_page_handles_out_of_order_gaps_and_overflow() {
-    let mut shadow = Vec::new();
-    let p2 = vec![0x22u8; 512];
-    let p0 = vec![0x11u8; 512];
-    assert!(place_hydrated_page(&mut shadow, 2, 512, &p2));
-    assert_eq!(shadow.len(), 1536);
-    assert!(shadow[..1024].iter().all(|&b| b == 0));
-    assert!(shadow[1024..1536].iter().all(|&b| b == 0x22));
+    // should_sweep_orphans
+    assert!(!should_sweep_orphans(0));
+    assert!(!should_sweep_orphans(1));
+    assert!(!should_sweep_orphans(ORPHAN_SWEEP_INTERVAL - 1));
+    assert!(should_sweep_orphans(ORPHAN_SWEEP_INTERVAL));
+    assert!(!should_sweep_orphans(ORPHAN_SWEEP_INTERVAL + 1));
+    assert!(should_sweep_orphans(ORPHAN_SWEEP_INTERVAL * 3));
 
-    assert!(place_hydrated_page(&mut shadow, 0, 512, &p0));
-    assert_eq!(shadow.len(), 1536);
-    assert!(shadow[..512].iter().all(|&b| b == 0x11));
-    assert!(shadow[512..1024].iter().all(|&b| b == 0));
-    assert!(shadow[1024..1536].iter().all(|&b| b == 0x22));
-
-    let snap = shadow.clone();
-    assert!(!place_hydrated_page(&mut shadow, 0, 0, &p0));
-    assert!(!place_hydrated_page(&mut shadow, 0, 511, &p0));
-    assert!(!place_hydrated_page(&mut shadow, usize::MAX, 512, &p0));
-    assert!(!place_hydrated_page(&mut shadow, usize::MAX / 512, 512, &p0));
-    assert_eq!(shadow, snap);
-}
-
-#[test]
-fn transition_lock_exhaustive_truth_table() {
-    assert_eq!(transition_lock(false, false, false), LockTransition { next_locked: false, should_respawn: false });
-    assert_eq!(transition_lock(false, false, true), LockTransition { next_locked: false, should_respawn: false });
-    assert_eq!(transition_lock(false, true, false), LockTransition { next_locked: true, should_respawn: true });
-    assert_eq!(transition_lock(false, true, true), LockTransition { next_locked: true, should_respawn: false });
-    assert_eq!(transition_lock(true, false, false), LockTransition { next_locked: true, should_respawn: false });
-    assert_eq!(transition_lock(true, true, false), LockTransition { next_locked: true, should_respawn: false });
-    assert_eq!(transition_lock(true, true, true), LockTransition { next_locked: true, should_respawn: false });
-}
-
-#[test]
-fn classify_doc_name_covers_all_paths_digits_and_overflow() {
-    assert_eq!(classify_doc_name(b"projects/p/databases/d/documents/vw/head"), DocKind::Head);
-    assert_eq!(classify_doc_name(b"head"), DocKind::Head);
-    assert_eq!(classify_doc_name(b"projects/p/databases/d/documents/vw/rsa"), DocKind::Rsa);
-    assert_eq!(classify_doc_name(b"rsa"), DocKind::Rsa);
-    assert_eq!(classify_doc_name(b"vw/p0"), DocKind::Page(0));
-    assert_eq!(classify_doc_name(b"vw/p9"), DocKind::Page(9));
-    assert_eq!(classify_doc_name(b"vw/p42"), DocKind::Page(42));
-    assert_eq!(classify_doc_name(b"p109"), DocKind::Page(109));
-
-    for bad in [
-        &b""[..], b"/", b"vw/", b"vw/p", b"vw/head2", b"vw/hea", b"vw/xead", b"vw/hxad",
-        b"vw/hexd", b"vw/heax", b"vw/rs", b"vw/rsab", b"vw/xsa", b"vw/rxa", b"vw/rsx",
-        b"vw/p1a", b"vw/p/", b"vw/p:0", b"vw/p/0", b"vw/p999999999999999999999999999999",
-    ] {
-        assert_eq!(classify_doc_name(bad), DocKind::Other);
+    // Exhaustive truth table for transition_lock
+    for was in [false, true] {
+        for lock in [false, true] {
+            for ovr in [false, true] {
+                let t = transition_lock(was, lock, ovr);
+                assert_eq!(
+                    t,
+                    LockTransition {
+                        next_locked: was || lock,
+                        should_respawn: !was && lock && !ovr,
+                    }
+                );
+            }
+        }
     }
-    let max_plus_one = format!("vw/p{}6", usize::MAX / 10);
-    assert_eq!(classify_doc_name(max_plus_one.as_bytes()), DocKind::Other);
-    let max_exact = format!("vw/p{}", usize::MAX);
-    assert_eq!(classify_doc_name(max_exact.as_bytes()), DocKind::Page(usize::MAX));
-    assert_eq!(calc_page_count(0, 65536), 0);
-    assert_eq!(calc_page_count(1, 512), 1);
-    assert_eq!(calc_page_count(512, 512), 1);
-    assert_eq!(calc_page_count(513, 512), 2);
-    assert_eq!(page_digits_slice(b"p0"), Some(&b"0"[..]));
-    assert_eq!(page_digits_slice(b"p"), None);
-    assert_eq!(page_digits_slice(b"x0"), None);
+}
+
+#[test]
+fn safe_segment_bytes_and_blob_keys_and_paths() {
+    // Exhaustive check over all 256 byte values
+    for b in 0u8..=255 {
+        let expected = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.');
+        assert_eq!(is_safe_seg_byte(b), expected, "byte {b:#x}");
+    }
+
+    // is_valid_seg
+    assert!(!is_valid_seg(b""));
+    assert!(!is_valid_seg(b"."));
+    assert!(!is_valid_seg(b".."));
+    assert!(is_valid_seg(b"..."));
+    assert!(is_valid_seg(b".a"));
+    assert!(is_valid_seg(b"a."));
+    assert!(is_valid_seg(b"a.."));
+    assert!(is_valid_seg(b"550e8400-e29b_41d4.bin"));
+    assert!(!is_valid_seg(b"a/b"));
+    assert!(!is_valid_seg(b"a\\b"));
+    assert!(!is_valid_seg(b"a\0b"));
+    assert!(!is_valid_seg(b"a b"));
+
+    // is_valid_blob_key
+    assert!(is_valid_blob_key(b"attachments/a/b")); // exact min len 15
+    assert!(is_valid_blob_key(b"sends/a/b")); // exact min len 9
+    assert!(is_valid_blob_key(b"attachments/cid-1/fid_2.dat"));
+    assert!(is_valid_blob_key(b"sends/sid-1/fid_2"));
+    assert!(!is_valid_blob_key(b""));
+    assert!(!is_valid_blob_key(b"attachments/"));
+    assert!(!is_valid_blob_key(b"sends/"));
+    assert!(!is_valid_blob_key(b"attachments/onlyone"));
+    assert!(!is_valid_blob_key(b"sends/onlyone"));
+    assert!(!is_valid_blob_key(b"attachments//fid"));
+    assert!(!is_valid_blob_key(b"attachments/cid/"));
+    assert!(!is_valid_blob_key(b"attachments/cid/fid/extra"));
+    assert!(!is_valid_blob_key(b"attachments/../db.sqlite3"));
+    assert!(!is_valid_blob_key(b"attachments/./fid"));
+    assert!(!is_valid_blob_key(b"attachments/cid/.."));
+    assert!(!is_valid_blob_key(b"attachments/cid/."));
+    assert!(!is_valid_blob_key(b"sends/../db.sqlite3"));
+    assert!(!is_valid_blob_key(b"other/cid/fid"));
+    assert!(!is_valid_blob_key(b"/attachments/cid/fid"));
+
+    // blob_key_from_path exact Vaultwarden 1.38.0 routes
+    assert_eq!(blob_key_from_path(b"/attachments/a/b"), Some(&b"attachments/a/b"[..])); // exact min len 16
+    assert_eq!(blob_key_from_path(b"/api/sends/a/b"), Some(&b"sends/a/b"[..])); // exact min len 14
+    assert_eq!(blob_key_from_path(b"/attachments/cid-1/fid_2"), Some(&b"attachments/cid-1/fid_2"[..]));
+    assert_eq!(blob_key_from_path(b"/api/sends/sid-1/fid_2"), Some(&b"sends/sid-1/fid_2"[..]));
+    assert_eq!(blob_key_from_path(b"/attachments/"), None);
+    assert_eq!(blob_key_from_path(b"/attachments/a"), None);
+    assert_eq!(blob_key_from_path(b"/attachments/../secret"), None);
+    assert_eq!(blob_key_from_path(b"/api/sends/"), None);
+    assert_eq!(blob_key_from_path(b"/api/sends/a"), None);
+    assert_eq!(blob_key_from_path(b"/api/sends/../secret"), None);
+    assert_eq!(blob_key_from_path(b"/sends/sid/fid"), None);
+    assert_eq!(blob_key_from_path(b"/api/attachments/cid/fid"), None);
+    assert_eq!(blob_key_from_path(b"/api/sync"), None);
+    assert_eq!(blob_key_from_path(b"/"), None);
 }
