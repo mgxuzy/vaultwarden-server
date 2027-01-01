@@ -119,7 +119,7 @@ impl State {
                 ("SIGNUPS_ALLOWED", &signups),
                 ("ENABLE_DB_WAL", "false"),
                 ("JOB_POLL_INTERVAL_MS", "0"),
-                ("WEBSOCKET_ENABLED", "false"),
+                ("ENABLE_WEBSOCKET", "false"),
                 ("USER_ATTACHMENT_LIMIT", "0"),
                 ("ORG_ATTACHMENT_LIMIT", "0"),
                 ("DATABASE_CONN_INIT", "PRAGMA busy_timeout=5000; PRAGMA synchronous=OFF;"),

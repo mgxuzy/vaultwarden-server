@@ -141,8 +141,7 @@ async fn main() -> Res {
     let bp = (env::var_os("CLOUDSDK_AUTH_ACCESS_TOKEN").is_some() || env::var_os("CLOUDSDK_AUTH_ACCESS_TOKEN_FILE").is_some())
         .then(|| format!("--billing-project={project}"));
     let parent = format!("//cloudresourcemanager.googleapis.com/projects/{project}");
-    let mut tag_args = vec!["resource-manager", "tags", "bindings", "list", "--parent", &parent, "--effective", "--format=value(namespacedTagValue)"];
-    if let Some(b) = &bp { tag_args.push(b); }
+    let tag_args = ["resource-manager", "tags", "bindings", "list", "--parent", &parent, "--effective", "--format=value(namespacedTagValue)"];
     let tags = Gcloud::raw(&tag_args, false, true).await.unwrap_or_default();
     let is_starter = tags.lines().any(|t| t == "google/system:managedBy/GCP-SaaS");
     let region = env::var("REGION").ok().filter(|s| !s.is_empty())
@@ -153,7 +152,7 @@ async fn main() -> Res {
     for (f, s) in [
         ("Procfile", "web: ./server\n"),
         ("firestore.rules", "rules_version = '2';\nservice cloud.firestore {\n  match /databases/{database}/documents {\n    match /{document=**} { allow read, write: if false; }\n  }\n}\n"),
-        (".gcloudignore", ".git/\n.gitignore\n.cargo/\n.env*\n.vw-digest\nflake.nix\nflake.lock\nresult\nresult-*\nREADME.md\nsrc/\ncrates/\nscripts/\ntests/\ntarget/\nCargo.*\nfirestore.rules\n*.map\n"),
+        (".gcloudignore", ".git/\n.gitignore\n.cargo/\n.env*\n.firebaserc\n.vw-digest\nflake.nix\nflake.lock\nresult\nresult-*\nREADME.md\nsrc/\ncrates/\nscripts/\ntests/\ntarget/\nCargo.*\nfirestore.rules\n*.map\n"),
     ] {
         if !Path::new(f).exists() { fs::write(f, s)?; }
     }
@@ -186,7 +185,7 @@ async fn main() -> Res {
     let live = if domain_url.is_empty() {
         let url = gc.run(&desc_args, false).await?;
         let uf = format!("--update-env-vars=DOMAIN={url}");
-        let mut upd = vec!["run", "services", "update", &service, "--region", &region, "--max=1", &uf];
+        let mut upd = vec!["run", "services", "update", &service, "--region", &region, "--max-instances=1", &uf];
         if is_starter { upd.push("--no-cpu-boost"); }
         gc.run(&upd, true).await?;
         url

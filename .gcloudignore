@@ -2,6 +2,7 @@
 .gitignore
 .cargo/
 .env*
+.firebaserc
 .vw-digest
 flake.nix
 flake.lock

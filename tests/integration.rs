@@ -839,6 +839,13 @@ async fn e2e_real_vaultwarden_signup_autolock_wipe_and_cold_restart() {
     let initial_commits = mock.lock().await.commits;
     assert_eq!(initial_commits, 1);
 
+    // Verify ENABLE_WEBSOCKET=false actually disables /notifications/hub in Vaultwarden 1.38.0
+    let (ws_status, _) = http
+        .send_status(Method::GET, &format!("{url1}/notifications/hub"), &[("upgrade", "websocket"), ("connection", "Upgrade")], Bytes::new())
+        .await
+        .unwrap();
+    assert_ne!(ws_status, StatusCode::SWITCHING_PROTOCOLS, "WebSocket hub must be disabled");
+
     // 2. Pre-registration send-verification-email is read-only -> 0 Firestore writes, stays unlocked
     let (st_code, raw) = send_json(&http, Method::POST, &format!("{url1}/identity/accounts/register/send-verification-email"), &[], json!({ "email": "alice@example.com", "name": "Alice" })).await;
     assert!(st_code.is_success(), "send-verification-email failed: {st_code}");

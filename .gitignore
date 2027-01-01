@@ -3,5 +3,6 @@
 /vaultwarden
 /web-vault
 /.vw-digest
+/.firebaserc
 /result
 /result-*
